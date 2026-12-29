@@ -1,0 +1,94 @@
+name: City Limit Windows playtest 0776673841
+on:
+  push:
+    branches: ['check/windows-0776673841']
+    paths: ['SHA256SUMS']
+
+permissions: {}
+jobs:
+  windows:
+    if: github.repository == 'dpro10/city-limit-downloads'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Verify the public downloads and test install, launch and removal
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $base = 'https://github.com/dpro10/city-limit-downloads/releases/download/playtest-0776673841'
+          $sums = "https://raw.githubusercontent.com/dpro10/city-limit-downloads/$env:GITHUB_SHA/SHA256SUMS"
+          $checks = @{}
+          $hashFile = Join-Path $env:RUNNER_TEMP 'SHA256SUMS'
+          Invoke-WebRequest $sums -OutFile $hashFile
+          foreach ($line in ((Get-Content -LiteralPath $hashFile -Raw) -split "\r?\n")) {
+            if ($line -match '^([0-9a-f]{64})  (City-Limit-[A-Za-z]+\.[a-z]+)$') { $checks[$Matches[2]] = $Matches[1] }
+          }
+          $work = Join-Path $env:RUNNER_TEMP 'CityLimitTest'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          Set-Location $work
+
+          function Get-VerifiedFile($name, $expected) {
+            if ($checks[$name] -ne $expected) { throw "Wrong checksum for $name" }
+            $file = Join-Path $work $name
+            Invoke-WebRequest "$base/$name" -OutFile $file
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ne $expected) { throw "Wrong SHA-256 for $name" }
+            Write-Host "Verified $name against the release checksum"
+            return $file
+          }
+
+          function Assert-Signed($file, $publisher) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file
+            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate) { throw "Invalid or unstamped signature on $file. $($sig.StatusMessage)" }
+            $who = $sig.SignerCertificate.GetNameInfo('SimpleName', $false)
+            if ($publisher -and $who -ne $publisher) { throw "Unexpected publisher for $file" }
+            Write-Host "Verified Windows signature and timestamp for $(Split-Path -Leaf $file)"
+            return $who
+          }
+
+          $setup = Get-VerifiedFile 'City-Limit-Setup.exe' '5e5f7d862225f388498241e7246b0e3922e7756f00871bf6748af82ca19dcbc9'
+          $zip = Get-VerifiedFile 'City-Limit-Windows.zip' '2b8375bea3595dd151b4835f5dde7ce9cde4779f02b8b2643d6a111184d0adf0'
+          $publisher = Assert-Signed $setup $null
+          Expand-Archive -LiteralPath $zip -DestinationPath "$work\portable"
+          $portable = "$work\portable\City Limit"
+          $installed = "$env:LOCALAPPDATA\Programs\City Limit"
+          $uninstaller = "$installed\Uninstall City Limit.exe"
+          $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\City Limit'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'City Limit.lnk'
+          if ((Test-Path $installed) -or (Test-Path $reg) -or (Test-Path $shortcut)) { throw 'The runner already has City Limit' }
+          $game = Get-Content -LiteralPath "$portable\resources\game\files.json" -Raw | ConvertFrom-Json
+          if ($game.id -ne '0776673841') { throw 'Unexpected game build' }
+          $binaries = @(Get-ChildItem -LiteralPath $portable -Recurse -File | Where-Object { $_.Extension -in '.exe','.dll','.node' })
+          if ($binaries.Count -lt 7) { throw 'Missing program files' }
+          foreach ($file in $binaries) {
+            $expected = if ($file.Name -eq 'd3dcompiler_47.dll') { 'Microsoft Corporation' } else { $publisher }
+            $null = Assert-Signed $file.FullName $expected
+          }
+          Write-Host 'Testing the standard per-user install'
+          $proc = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw "Setup failed with code $($proc.ExitCode)" }
+          $null = Assert-Signed $uninstaller $publisher
+          try {
+            if ((Get-ItemProperty -LiteralPath $reg).InstallLocation -ne $installed -or !(Test-Path $shortcut)) { throw 'Install registration or shortcut missing' }
+            $files = @(Get-ChildItem -LiteralPath $portable -File -Recurse)
+            foreach ($file in $files) {
+              $rel = [IO.Path]::GetRelativePath($portable, $file.FullName)
+              $copy = Join-Path $installed $rel
+              if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) { throw "Installed file differs: $rel" }
+            }
+            if (@(Get-ChildItem -LiteralPath $installed -File -Recurse).Count -ne $files.Count + 1) { throw 'Unexpected installed files' }
+            Write-Host "Matched $($files.Count) files with the portable copy"
+            # The built-in test selects Downtown Austin and exits after the game draws frames.
+            $gameProcess = Start-Process -FilePath "$installed\City Limit.exe" -ArgumentList '--try-out' -PassThru -RedirectStandardOutput "$work\log.txt" -RedirectStandardError "$work\errors.txt"
+            if (!$gameProcess.WaitForExit(620000)) { $gameProcess.Kill($true); throw 'Timed out opening Downtown Austin' }
+            $gameProcess.WaitForExit()
+            $log = (Get-Content -LiteralPath "$work\log.txt","$work\errors.txt" -Raw) -join "`n"
+            if ($gameProcess.ExitCode -ne 0 -or $log -notmatch 'try-out: ok') { throw "Launch did not confirm success. Exit code $($gameProcess.ExitCode)" }
+            Write-Host 'Downtown Austin opened and rendered'
+          } finally {
+            Write-Host 'Testing uninstall'
+            $remove = Start-Process -FilePath $uninstaller -ArgumentList '/S' -PassThru -Wait
+            for ($i=0; $i -lt 30 -and (Test-Path $installed); $i++) { Start-Sleep -Seconds 1 }
+            if ($remove.ExitCode -ne 0 -or (Test-Path $installed) -or (Test-Path $reg) -or (Test-Path $shortcut)) { throw 'Incomplete uninstall' }
+            Write-Host 'Removed folder, registration and shortcut'
+          }
