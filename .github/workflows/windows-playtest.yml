@@ -2,7 +2,7 @@ name: City Limit Windows playtest 0776673841
 on:
   push:
     branches: ['check/windows-0776673841']
-    paths: ['SHA256SUMS']
+    paths: ['.github/workflows/windows-playtest.yml']
 
 permissions: {}
 jobs:
@@ -41,7 +41,17 @@ jobs:
             $sig = Get-AuthenticodeSignature -LiteralPath $file
             if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate) { throw "Invalid or unstamped signature on $file. $($sig.StatusMessage)" }
             $who = $sig.SignerCertificate.GetNameInfo('SimpleName', $false)
-            if ($publisher -and $who -ne $publisher) { throw "Unexpected publisher for $file" }
+            if ((Split-Path -Leaf $file) -eq 'd3dcompiler_47.dll') {
+              # Windows may return a catalog publisher. Check the exact file and its embedded
+              # Microsoft certificate separately, in addition to Windows trust and timestamp.
+              Write-Host "Windows signature type for the graphics DLL is $($sig.SignatureType)"
+              if ((Get-FileHash -LiteralPath $file).Hash -ne 'f5c95e919b4ffa1ac71049cd45b9f986d2965e6888395ca2806337985334fa56') { throw 'Different graphics DLL' }
+              $cert = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($file)
+              try {
+                $fingerprint = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($cert.GetRawCertData()))
+                if ($fingerprint -ne '0ba22e4765f7a160178ec90535c37f024916fbce0d9da63118d69662b5fed7eb' -or $cert.Subject -notmatch 'CN=Microsoft Corporation') { throw 'Wrong embedded Microsoft signer' }
+              } finally { $cert.Dispose() }
+            } elseif ($publisher -and $who -ne $publisher) { throw "Unexpected publisher for $file" }
             Write-Host "Verified Windows signature and timestamp for $(Split-Path -Leaf $file)"
             return $who
           }
@@ -61,8 +71,7 @@ jobs:
           $binaries = @(Get-ChildItem -LiteralPath $portable -Recurse -File | Where-Object { $_.Extension -in '.exe','.dll','.node' })
           if ($binaries.Count -lt 7) { throw 'Missing program files' }
           foreach ($file in $binaries) {
-            $expected = if ($file.Name -eq 'd3dcompiler_47.dll') { 'Microsoft Corporation' } else { $publisher }
-            $null = Assert-Signed $file.FullName $expected
+            $null = Assert-Signed $file.FullName $publisher
           }
           Write-Host 'Testing the standard per-user install'
           $proc = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait
@@ -83,6 +92,7 @@ jobs:
             if (!$gameProcess.WaitForExit(620000)) { $gameProcess.Kill($true); throw 'Timed out opening Downtown Austin' }
             $gameProcess.WaitForExit()
             $log = (Get-Content -LiteralPath "$work\log.txt","$work\errors.txt" -Raw) -join "`n"
+            foreach ($marker in [regex]::Matches($log,'try-out: [^\r\n]{1,130}')) { Write-Host $marker.Value }
             if ($gameProcess.ExitCode -ne 0 -or $log -notmatch 'try-out: ok') { throw "Launch did not confirm success. Exit code $($gameProcess.ExitCode)" }
             Write-Host 'Downtown Austin opened and rendered'
           } finally {
